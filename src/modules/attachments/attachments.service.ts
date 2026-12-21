@@ -1,23 +1,22 @@
 
 import {
-    BadRequestException,
+  BadRequestException,
   ForbiddenException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
+import { put, get, del } from '@vercel/blob';
 import {
   TaskAttachment,
   TaskAttachmentDocument,
 } from './schemas/task-attachment.schema';
-
-import { OrganizationMember, OrganizationMemberDocument } from '../organizations/schema/organization-member.schema';
+import {
+  OrganizationMember,
+  OrganizationMemberDocument,
+} from '../organizations/schema/organization-member.schema';
 import { Task, TaskDocument } from '../tasks/schemas/task.schema';
-import { basename, join } from 'path';
-import { existsSync } from 'fs';
-import { unlink } from 'node:fs/promises';
-
 
 @Injectable()
 export class AttachmentsService {
@@ -62,30 +61,43 @@ export class AttachmentsService {
     }
   }
 
-    async create(
+  async create(
     userId: string,
     organizationId: string,
     taskId: string,
     file: Express.Multer.File,
-    ) {
-    try {
-        await this.verifyMembership(userId, organizationId);
-        await this.verifyTask(organizationId, taskId);
+  ) {
+    await this.verifyMembership(userId, organizationId);
+    await this.verifyTask(organizationId, taskId);
 
-        return await this.attachmentModel.create({
+    const safeName = file.originalname
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .slice(-150);
+
+    const pathname =
+      `organizations/${organizationId}/tasks/${taskId}/${new Types.ObjectId()}-${safeName}`;
+
+    const blob = await put(pathname, file.buffer, {
+      access: 'private',
+      addRandomSuffix: true,
+      contentType: file.mimetype,
+    });
+
+    try {
+      return await this.attachmentModel.create({
         organizationId: new Types.ObjectId(organizationId),
         taskId: new Types.ObjectId(taskId),
         uploadedBy: new Types.ObjectId(userId),
         originalName: file.originalname,
-        storageKey: file.filename,
+        storageKey: blob.pathname,
         mimeType: file.mimetype,
         size: file.size,
-        });
+      });
     } catch (error) {
-        await this.cleanupUploadedFile(file).catch(() => undefined);
-        throw error;
+      await del(blob.url).catch(() => undefined);
+      throw error;
     }
-    }
+  }
 
   async findAll(
     userId: string,
@@ -105,79 +117,96 @@ export class AttachmentsService {
       .lean();
   }
 
-    async findOne(
-        userId: string,
-        organizationId: string,
-        taskId: string,
-        attachmentId: string,
-    ) {
-        await this.verifyMembership(userId, organizationId);
-        await this.verifyTask(organizationId, taskId);
 
-        const attachment = await this.attachmentModel.findOne({
-            _id: new Types.ObjectId(attachmentId),
-            organizationId: new Types.ObjectId(organizationId),
-            taskId: new Types.ObjectId(taskId),
-        });
+async findOne(
+  userId: string,
+  organizationId: string,
+  taskId: string,
+  attachmentId: string,
+) {
+  await this.verifyMembership(userId, organizationId);
+  await this.verifyTask(organizationId, taskId);
 
-        if (!attachment) {
-            throw new NotFoundException('Attachment not found.');
-        }
+  const attachment = await this.attachmentModel.findOne({
+    _id: new Types.ObjectId(attachmentId),
+    organizationId: new Types.ObjectId(organizationId),
+    taskId: new Types.ObjectId(taskId),
+  });
 
-        const storageKey = attachment.storageKey;
+  if (!attachment) {
+    throw new NotFoundException('Attachment not found.');
+  }
 
-        if (
-            !storageKey ||
-            basename(storageKey) !== storageKey
-        ) {
-            throw new BadRequestException('Invalid attachment storage key.');
-        }
+  const storageKey = attachment.storageKey;
 
-        const filePath = join(process.cwd(), 'uploads', storageKey);
+  if (
+    !storageKey ||
+    storageKey.startsWith('/') ||
+    storageKey.includes('..') ||
+    storageKey.includes('\\')
+  ) {
+    throw new BadRequestException(
+      'Invalid attachment storage key.',
+    );
+  }
 
-        if (!existsSync(filePath)) {
-            throw new NotFoundException('Attachment file not found.');
-        }
+  const result = await get(storageKey, {
+    access: 'private',
+  });
 
-        return { attachment, filePath };
-    }
+  if (!result || result.statusCode !== 200) {
+    throw new NotFoundException('Attachment file not found.');
+  }
 
-    async remove(
-        userId: string,
-        organizationId: string,
-        taskId: string,
-        attachmentId: string,
-    ) {
-        const { attachment, filePath } = await this.findOne(
-            userId,
-            organizationId,
-            taskId,
-            attachmentId,
-        );
+  return {
+    attachment,
+    stream: result.stream,
+  };
+}
 
-        await unlink(filePath);
+async remove(
+  userId: string,
+  organizationId: string,
+  taskId: string,
+  attachmentId: string,
+) {
+  await this.verifyMembership(userId, organizationId);
+  await this.verifyTask(organizationId, taskId);
 
-        await this.attachmentModel.deleteOne({
-            _id: attachment._id,
-            organizationId: new Types.ObjectId(organizationId),
-            taskId: new Types.ObjectId(taskId),
-        });
+  const attachment = await this.attachmentModel.findOne({
+    _id: new Types.ObjectId(attachmentId),
+    organizationId: new Types.ObjectId(organizationId),
+    taskId: new Types.ObjectId(taskId),
+  });
 
-        return {
-            message: 'Attachment deleted successfully.',
-        };
-    }
+  if (!attachment) {
+    throw new NotFoundException('Attachment not found.');
+  }
 
-    private async cleanupUploadedFile(file?: Express.Multer.File) {
-        if (!file?.path) return;
+  const storageKey = attachment.storageKey;
 
-        try {
-            await unlink(file.path);
-        } catch (error: any) {
-            // Ignore if the file has already been removed.
-            if (error.code !== 'ENOENT') {
-            throw error;
-            }
-        }
-    }
+  if (
+    !storageKey ||
+    storageKey.startsWith('/') ||
+    storageKey.includes('..') ||
+    storageKey.includes('\\')
+  ) {
+    throw new BadRequestException(
+      'Invalid attachment storage key.',
+    );
+  }
+
+  await del(storageKey);
+
+  await this.attachmentModel.deleteOne({
+    _id: attachment._id,
+    organizationId: new Types.ObjectId(organizationId),
+    taskId: new Types.ObjectId(taskId),
+  });
+
+  return {
+    message: 'Attachment deleted successfully.',
+  };
+}
+
 }

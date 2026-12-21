@@ -1,36 +1,54 @@
 
 import {
+  BadRequestException,
   Controller,
+  Delete,
   Get,
   Param,
   Post,
+  StreamableFile,
   UploadedFile,
   UseGuards,
   UseInterceptors,
-  BadRequestException
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
-import { diskStorage } from 'multer';
+import { memoryStorage } from 'multer';
 import { extname } from 'path';
-import { randomUUID } from 'crypto';
-import {
-  Delete,
-  StreamableFile,
-} from '@nestjs/common';
 import * as CFB from 'cfb';
 import * as yauzl from 'yauzl';
-import { createReadStream } from 'fs';
+import { fromBuffer } from 'file-type';
+
 import { AttachmentsService } from './attachments.service';
-import { fromFile } from 'file-type';
-import { unlink } from 'fs/promises';
 import { ParseObjectIdPipe } from '../../common/pipes/parse-object-id.pipe';
 import { JwtAuthGuard } from '../auth/guards/jwt-auth.guard';
-import { type AuthenticatedUser, CurrentUser } from '../auth/decorators/current-user.decorator';
+import {
+  type AuthenticatedUser,
+  CurrentUser,
+} from '../auth/decorators/current-user.decorator';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
 
-function validateLegacyOfficeFile(filePath: string, extension: string): boolean {
+const ALLOWED_MIME_TYPES = [
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/webp',
+  'application/pdf',
+  'text/plain',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.ms-excel',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+];
+
+function validateLegacyOfficeFile(
+  buffer: Buffer,
+  extension: string,
+): boolean {
   try {
-    const container = CFB.read(filePath, { type: 'file' });
+    const container = CFB.read(buffer, { type: 'buffer' });
 
     if (extension === '.doc') {
       return Boolean(CFB.find(container, 'WordDocument'));
@@ -49,23 +67,21 @@ function validateLegacyOfficeFile(filePath: string, extension: string): boolean 
   }
 }
 
-
 async function validateOfficeZip(
-  filePath: string,
+  buffer: Buffer,
   extension: string,
 ): Promise<boolean> {
   const MAX_ENTRIES = 2000;
-  const MAX_TOTAL_SIZE = 100 * 1024 * 1024; // 100 MB
-  const MAX_ENTRY_SIZE = 50 * 1024 * 1024; // 50 MB
+  const MAX_TOTAL_SIZE = 100 * 1024 * 1024;
+  const MAX_ENTRY_SIZE = 50 * 1024 * 1024;
   const MAX_COMPRESSION_RATIO = 200;
-  const MAX_MANIFEST_SIZE = 1024 * 1024; // 1 MB
+  const MAX_MANIFEST_SIZE = 1024 * 1024;
 
   return new Promise((resolve) => {
-    yauzl.open(
-      filePath,
+    yauzl.fromBuffer(
+      buffer,
       {
         lazyEntries: true,
-        autoClose: true,
         validateEntrySizes: true,
       },
       (error, zipFile) => {
@@ -85,7 +101,6 @@ async function validateOfficeZip(
         const finish = (valid: boolean) => {
           if (finished) return;
           finished = true;
-          zipFile.close();
           resolve(valid);
         };
 
@@ -103,7 +118,6 @@ async function validateOfficeZip(
 
           const name = entry.fileName.replace(/\\/g, '/');
 
-          // Skip directory entries.
           if (name.endsWith('/')) {
             zipFile.readEntry();
             return;
@@ -112,13 +126,11 @@ async function validateOfficeZip(
           const compressedSize = entry.compressedSize;
           const uncompressedSize = entry.uncompressedSize;
 
-          // Reject entries exceeding the individual size limit.
           if (uncompressedSize > MAX_ENTRY_SIZE) {
             finish(false);
             return;
           }
 
-          // Check the declared compression ratio.
           if (
             uncompressedSize > 0 &&
             (compressedSize === 0 ||
@@ -169,7 +181,6 @@ async function validateOfficeZip(
               entryActualSize += chunk.length;
               totalActualSize += chunk.length;
 
-              // Check actual decompressed size.
               if (
                 entryActualSize > MAX_ENTRY_SIZE ||
                 totalActualSize > MAX_TOTAL_SIZE
@@ -228,15 +239,15 @@ async function validateOfficeZip(
   });
 }
 
-
 async function validateFileSignature(
   file: Express.Multer.File,
 ): Promise<boolean> {
   const extension = extname(file.originalname).toLowerCase();
 
-  const detectedType = await fromFile(file.path).catch(() => undefined);
+  const detectedType = await fromBuffer(file.buffer).catch(
+    () => undefined,
+  );
 
-  // Image and PDF validation.
   const simpleMimeTypes: Record<string, string> = {
     '.jpg': 'image/jpeg',
     '.jpeg': 'image/jpeg',
@@ -253,37 +264,34 @@ async function validateFileSignature(
     );
   }
 
-  // Legacy DOC and XLS files.
   if (extension === '.doc' || extension === '.xls') {
     const expectedMime =
       extension === '.doc'
         ? 'application/msword'
         : 'application/vnd.ms-excel';
 
-    if (file.mimetype !== expectedMime) return false;
+    if (file.mimetype !== expectedMime) {
+      return false;
+    }
 
-    return validateLegacyOfficeFile(file.path, extension);
+    return validateLegacyOfficeFile(file.buffer, extension);
   }
 
-  // Modern DOCX and XLSX files.
   if (extension === '.docx' || extension === '.xlsx') {
     const expectedMime =
       extension === '.docx'
         ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
         : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 
-    if (file.mimetype !== expectedMime) return false;
+    if (file.mimetype !== expectedMime) {
+      return false;
+    }
 
-    return validateOfficeZip(file.path, extension);
+    return validateOfficeZip(file.buffer, extension);
   }
 
-  // Plain text: no fixed magic-byte signature.
   if (extension === '.txt' && file.mimetype === 'text/plain') {
-    const fs = await import('fs/promises');
-    const buffer = await fs.readFile(file.path);
-
-    // Reject binary/null-byte content.
-    return !buffer.includes(0);
+    return !file.buffer.includes(0);
   }
 
   return false;
@@ -299,31 +307,12 @@ export class AttachmentsController {
   @Post()
   @UseInterceptors(
     FileInterceptor('file', {
-      storage: diskStorage({
-        destination: './uploads',
-        filename: (_req, file, callback) => {
-          const uniqueName = `${randomUUID()}${extname(file.originalname).toLowerCase()}`;
-          callback(null, uniqueName);
-        },
-      }),
+      storage: memoryStorage(),
       limits: {
-        fileSize: 10 * 1024 * 1024,
+        fileSize: MAX_FILE_SIZE,
       },
       fileFilter: (_req, file, callback) => {
-        const allowedMimeTypes = [
-          'image/jpeg',
-          'image/png',
-          'image/gif',
-          'image/webp',
-          'application/pdf',
-          'text/plain',
-          'application/msword',
-          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-          'application/vnd.ms-excel',
-          'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-        ];
-
-        if (!allowedMimeTypes.includes(file.mimetype)) {
+        if (!ALLOWED_MIME_TYPES.includes(file.mimetype)) {
           return callback(
             new BadRequestException('Unsupported file type'),
             false,
@@ -334,39 +323,33 @@ export class AttachmentsController {
       },
     }),
   )
-    async upload(
-        @CurrentUser() user: AuthenticatedUser,
-        @Param('organizationId', ParseObjectIdPipe)
-        organizationId: string,
-        @Param('taskId', ParseObjectIdPipe)
-        taskId: string,
-        @UploadedFile()
-            file: Express.Multer.File,
-        ) {
-        if (!file) {
-            throw new BadRequestException('File is required');
-        }
-
-        try {
-            const isValid = await validateFileSignature(file);
-
-            if (!isValid) {
-                throw new BadRequestException(
-                'File content does not match an allowed file type.',
-                );
-            }
-        } catch (error) {
-            await unlink(file.path).catch(() => undefined);
-            throw error;
-        }
-
-        return this.attachmentsService.create(
-            user.sub,
-            organizationId,
-            taskId,
-            file,
-        );
+  async upload(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('organizationId', ParseObjectIdPipe)
+    organizationId: string,
+    @Param('taskId', ParseObjectIdPipe)
+    taskId: string,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    if (!file) {
+      throw new BadRequestException('File is required');
     }
+
+    const isValid = await validateFileSignature(file);
+
+    if (!isValid) {
+      throw new BadRequestException(
+        'File content does not match an allowed file type.',
+      );
+    }
+
+    return this.attachmentsService.create(
+      user.sub,
+      organizationId,
+      taskId,
+      file,
+    );
+  }
 
   @Get()
   findAll(
@@ -383,46 +366,47 @@ export class AttachmentsController {
     );
   }
 
-    @Get(':attachmentId/download')
-    async download(
-        @CurrentUser() user: AuthenticatedUser,
-        @Param('organizationId', ParseObjectIdPipe)
-        organizationId: string,
-        @Param('taskId', ParseObjectIdPipe)
-        taskId: string,
-        @Param('attachmentId', ParseObjectIdPipe)
-        attachmentId: string,
-    ) {
-        const { attachment, filePath } =
-            await this.attachmentsService.findOne(
-            user.sub,
-            organizationId,
-            taskId,
-            attachmentId,
-            );
+  @Get(':attachmentId/download')
+  async download(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('organizationId', ParseObjectIdPipe)
+    organizationId: string,
+    @Param('taskId', ParseObjectIdPipe)
+    taskId: string,
+    @Param('attachmentId', ParseObjectIdPipe)
+    attachmentId: string,
+  ) {
+    const { attachment, stream } =
+      await this.attachmentsService.findOne(
+        user.sub,
+        organizationId,
+        taskId,
+        attachmentId,
+      );
 
-        return new StreamableFile(createReadStream(filePath), {
-            type: attachment.mimeType,
-            disposition: `attachment; filename*=UTF-8''${encodeURIComponent(attachment.originalName)}`,
-            length: attachment.size,
-        });
-    }
+    const nodeStream = Readable.fromWeb(stream as unknown as NodeWebReadableStream);
+    return new StreamableFile(nodeStream, {
+      type: attachment.mimeType,
+      disposition: `attachment; filename*=UTF-8''${encodeURIComponent(attachment.originalName)}`,
+      length: attachment.size,
+    });
+  }
 
-    @Delete(':attachmentId')
-    remove(
-        @CurrentUser() user: AuthenticatedUser,
-        @Param('organizationId', ParseObjectIdPipe)
-        organizationId: string,
-        @Param('taskId', ParseObjectIdPipe)
-        taskId: string,
-        @Param('attachmentId', ParseObjectIdPipe)
-        attachmentId: string,
-    ) {
-        return this.attachmentsService.remove(
-            user.sub,
-            organizationId,
-            taskId,
-            attachmentId,
-        );
-    }
+  @Delete(':attachmentId')
+  remove(
+    @CurrentUser() user: AuthenticatedUser,
+    @Param('organizationId', ParseObjectIdPipe)
+    organizationId: string,
+    @Param('taskId', ParseObjectIdPipe)
+    taskId: string,
+    @Param('attachmentId', ParseObjectIdPipe)
+    attachmentId: string,
+  ) {
+    return this.attachmentsService.remove(
+      user.sub,
+      organizationId,
+      taskId,
+      attachmentId,
+    );
+  }
 }

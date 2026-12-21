@@ -60,3 +60,8 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # Uploaded task attachments
 /uploads/
+
+.vercel
+.env
+.env.*
+!.env.example

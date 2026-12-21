@@ -23,6 +23,7 @@ const logger = new Logger('MongoDB');
   imports: [
     ConfigModule.forRoot({
       isGlobal: true,
+      envFilePath: ['.env.local', '.env'],
     }),
     ScheduleModule.forRoot(),
     MongooseModule.forRootAsync({
