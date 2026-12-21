@@ -34,41 +34,46 @@ export class AuthController {
         refreshToken: string;
     },
     ) {
-    const secure = process.env.NODE_ENV === 'production';
-    const sameSite = secure ? 'none' : 'lax';
+    const isProduction =
+        process.env.VERCEL_ENV === 'production' ||
+        process.env.NODE_ENV === 'production';
+
+    const cookieOptions = {
+        httpOnly: true,
+        secure: isProduction,
+        sameSite: (isProduction ? 'none' : 'lax') as 'none' | 'lax',
+    };
 
     response.cookie('access_token', tokens.accessToken, {
-        httpOnly: true,
-        secure,
-        sameSite,
+        ...cookieOptions,
         maxAge: 15 * 60 * 1000,
         path: '/',
     });
 
     response.cookie('refresh_token', tokens.refreshToken, {
-        httpOnly: true,
-        secure,
-        sameSite,
+        ...cookieOptions,
         maxAge: 7 * 24 * 60 * 60 * 1000,
         path: '/auth',
     });
     }
-    
     private clearAuthCookies(response: Response) {
-    const secure = process.env.NODE_ENV === 'production';
-    const sameSite = secure ? 'none' : 'lax';
+    const isProduction =
+        process.env.VERCEL_ENV === 'production' ||
+        process.env.NODE_ENV === 'production';
+
+    const cookieOptions = {
+        httpOnly: true,
+        secure: isProduction,
+        sameSite: (isProduction ? 'none' : 'lax') as 'none' | 'lax',
+    };
 
     response.clearCookie('access_token', {
-        httpOnly: true,
-        secure,
-        sameSite,
+        ...cookieOptions,
         path: '/',
     });
 
     response.clearCookie('refresh_token', {
-        httpOnly: true,
-        secure,
-        sameSite,
+        ...cookieOptions,
         path: '/auth',
     });
     }
