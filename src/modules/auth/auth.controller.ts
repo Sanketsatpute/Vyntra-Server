@@ -27,42 +27,50 @@ export class AuthController {
     private readonly userService: UsersService
   ) {}
 
-    private setAuthCookies(response: Response, tokens: {accessToken: string; refreshToken: string;}) {
-        const secure = process.env.NODE_ENV === 'production';
+    private setAuthCookies(
+    response: Response,
+    tokens: {
+        accessToken: string;
+        refreshToken: string;
+    },
+    ) {
+    const secure = process.env.NODE_ENV === 'production';
+    const sameSite = secure ? 'none' : 'lax';
 
-        response.cookie('access_token', tokens.accessToken, {
-            httpOnly: true,
-            secure,
-            sameSite: 'lax',
-            maxAge: 15 * 60 * 1000,
-            path: '/',
-        });
+    response.cookie('access_token', tokens.accessToken, {
+        httpOnly: true,
+        secure,
+        sameSite,
+        maxAge: 15 * 60 * 1000,
+        path: '/',
+    });
 
-        response.cookie('refresh_token', tokens.refreshToken, {
-            httpOnly: true,
-            secure,
-            sameSite: 'lax',
-            maxAge: 7 * 24 * 60 * 60 * 1000,
-            path: '/auth',
-        });
+    response.cookie('refresh_token', tokens.refreshToken, {
+        httpOnly: true,
+        secure,
+        sameSite,
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+        path: '/auth',
+    });
     }
+    
+    private clearAuthCookies(response: Response) {
+    const secure = process.env.NODE_ENV === 'production';
+    const sameSite = secure ? 'none' : 'lax';
 
-    private clearAuthCookies(response: Response){
-        const secure = process.env.NODE_ENV === 'production';
+    response.clearCookie('access_token', {
+        httpOnly: true,
+        secure,
+        sameSite,
+        path: '/',
+    });
 
-        response.clearCookie('access_token', {
-            httpOnly: true,
-            secure,
-            sameSite: 'lax',
-            path: '/',
-        });
-
-        response.clearCookie('refresh_token', {
-            httpOnly: true,
-            secure,
-            sameSite: 'lax',
-            path: '/auth',
-        });
+    response.clearCookie('refresh_token', {
+        httpOnly: true,
+        secure,
+        sameSite,
+        path: '/auth',
+    });
     }
 
     @Post('register')
